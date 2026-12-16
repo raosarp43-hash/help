@@ -1,6 +1,6 @@
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import magnit_stores as ms
@@ -53,8 +53,9 @@ class MagnitStoresTests(unittest.TestCase):
             make_store("missing"),
         ]
         prices = {"9499": 9499, "9600": 9600, "9601": 9601, "zero": 0, "missing": None}
-        cheap = ms.collect_cheap_stores(stores, price_fetcher=lambda code: prices[code])
+        cheap, failures = ms.collect_cheap_stores(stores, price_fetcher=lambda code: prices[code])
         self.assertEqual([(s["externalId"]["storeCode"], p) for s, p in cheap], [("9499", 9499)])
+        self.assertEqual(failures, [])
 
     def test_main_prints_required_format(self):
         store = make_store("610720", address="Ростовская обл, г Ростов-на-Дону, ул Металлургическая, д 15")
@@ -68,6 +69,53 @@ class MagnitStoresTests(unittest.TestCase):
             out.getvalue().strip(),
             "Магнит (код 610720) — Ростовская обл, г Ростов-на-Дону, ул Металлургическая, д 15 — 94.99 ₽",
         )
+
+    def test_collect_cheap_stores_isolates_price_fetch_failures(self):
+        stores = [make_store("one"), make_store("two"), make_store("three")]
+        prices = {"one": 9499, "two": 9600, "three": 9499}
+
+        def price_fetcher(code):
+            if code == "three":
+                raise RuntimeError("HTTP 429")
+            return prices[code]
+
+        cheap, failures = ms.collect_cheap_stores(stores, price_fetcher=price_fetcher)
+        self.assertEqual([(s["externalId"]["storeCode"], p) for s, p in cheap], [("one", 9499)])
+        self.assertEqual([(code, str(exc)) for code, exc in failures], [("three", "HTTP 429")])
+
+    def test_main_prints_matches_but_fails_when_some_prices_unresolved(self):
+        stores = [make_store("610720"), make_store("610721")]
+        prices = {"610720": 9499, "610721": 9600}
+
+        def price_fetcher(code):
+            if code == "610721":
+                raise RuntimeError("connection reset")
+            return prices[code]
+
+        with mock.patch.object(ms, "fetch_magnit_stores", return_value=stores), \
+             mock.patch.object(ms, "fetch_price_kopecks", side_effect=price_fetcher):
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = ms.main()
+        self.assertEqual(code, 1)
+        self.assertIn("Магнит (код 610720)", out.getvalue())
+        self.assertIn("connection reset", err.getvalue())
+        self.assertIn("магазинов", err.getvalue())
+        self.assertIn("Проверьте доступность magnit.ru и повторите запуск", err.getvalue())
+
+    def test_main_does_not_print_empty_message_when_all_prices_fail(self):
+        store = make_store("610720")
+        with mock.patch.object(ms, "fetch_magnit_stores", return_value=[store]), \
+             mock.patch.object(ms, "fetch_price_kopecks", side_effect=RuntimeError("API outage")):
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = ms.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("магазинов с ценой ниже 96 ₽ не найдено", out.getvalue())
+        self.assertIn("API outage", err.getvalue())
 
     def test_main_prints_exact_empty_message_when_nothing_below_threshold(self):
         store = make_store("610720")

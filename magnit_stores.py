@@ -132,19 +132,27 @@ def format_price(price_kopecks):
 
 
 def collect_cheap_stores(stores, price_fetcher=None, threshold=PRICE_THRESHOLD_KOPECKS):
+    """Возвращает (подходящие магазины, ошибки получения цены)."""
     if price_fetcher is None:
         price_fetcher = fetch_price_kopecks
 
     def get_price(store):
         store_code = (store.get("externalId") or {}).get("storeCode")
         try:
-            return store_code, price_fetcher(store_code)
+            return store_code, price_fetcher(store_code), None
         except Exception as exc:  # noqa: BLE001 - один магазин не должен ронять весь список
-            print(f"Предупреждение: не удалось получить цену для магазина {store_code}: {exc}", file=sys.stderr)
-            return store_code, None
+            return store_code, None, exc
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-        prices = dict(executor.map(get_price, stores))
+        outcomes = list(executor.map(get_price, stores))
+
+    prices = {}
+    failures = []
+    for store_code, price, error in outcomes:
+        if error is not None:
+            failures.append((store_code, error))
+        else:
+            prices[store_code] = price
 
     result = []
     for store in stores:
@@ -153,25 +161,34 @@ def collect_cheap_stores(stores, price_fetcher=None, threshold=PRICE_THRESHOLD_K
         if isinstance(price, int) and not isinstance(price, bool) and 0 < price < threshold:
             result.append((store, price))
     result.sort(key=lambda item: (item[1], item[0].get("address") or ""))
-    return result
+    return result, failures
 
 
 def main():
     try:
         stores = fetch_magnit_stores()
-        cheap_stores = collect_cheap_stores(stores)
+        cheap_stores, failures = collect_cheap_stores(stores)
     except Exception as exc:  # noqa: BLE001 - показываем пользователю понятную ошибку
-        print(f"Ошибка: {exc}", file=sys.stderr)
+        print(f"Ошибка: {exc}. Проверьте доступность magnit.ru и повторите запуск.", file=sys.stderr)
         return 1
-
-    if not cheap_stores:
-        print(NO_RESULTS_MESSAGE)
-        return 0
 
     for store, price in cheap_stores:
         name = store_display_name(store)
         address = store.get("address") or ""
         print(f"{name} — {address} — {format_price(price)}")
+
+    if failures:
+        for store_code, exc in failures:
+            print(f"Ошибка: не удалось получить цену для магазина {store_code}: {exc}", file=sys.stderr)
+        print(
+            f"Ошибка: не удалось проверить цены в {len(failures)} из {len(stores)} магазинов; "
+            "список неполный. Проверьте доступность magnit.ru и повторите запуск.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not cheap_stores:
+        print(NO_RESULTS_MESSAGE)
     return 0
 
 
